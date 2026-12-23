@@ -1,0 +1,229 @@
+﻿name: Build itDesk Windows Client
+
+on:
+  workflow_dispatch:
+    inputs:
+      rustdesk_tag:
+        description: "Тег/версия исходников RustDesk"
+        required: true
+        default: "1.5.5"
+      app_name:
+        description: "Название программы и .exe файла"
+        required: true
+        default: "itDesk"
+      client_version:
+        description: "Версия сборки (например, v7 -> itDesk-v7.exe)"
+        required: true
+        default: "v7"
+      server_domain:
+        description: "Домен ID/Relay-сервера (без https://)"
+        required: true
+        default: "id.example.com"
+      api_server:
+        description: "URL API-сервера и веб-панели"
+        required: true
+        default: "https://id.example.com"
+
+env:
+  RUST_VERSION: "1.75"
+  LLVM_VERSION: "15.0.6"
+  FLUTTER_VERSION: "3.24.5"
+  FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VCPKG_BINARY_SOURCES: "clear"
+
+jobs:
+  generate-bridge:
+    name: Generate Flutter-Rust Bridge
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Клонирование RustDesk (${{ inputs.rustdesk_tag }})
+        run: |
+          git clone --depth 1 --branch "${{ inputs.rustdesk_tag }}" --recurse-submodules --shallow-submodules https://github.com/rustdesk/rustdesk.git rustdesk
+
+      - name: Установка системных зависимостей
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang cmake curl git g++ libclang-dev libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
+
+      - name: Установка Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: "rustfmt"
+
+      - name: Установка Flutter 3.22.3 (для bridge)
+        uses: subosito/flutter-action@v2.12.0
+        with:
+          channel: "stable"
+          flutter-version: "3.22.3"
+          cache: true
+
+      - name: Генерация bridge-файлов
+        working-directory: rustdesk
+        shell: bash
+        run: |
+          cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
+          pushd flutter && sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' pubspec.yaml && flutter pub get && popd
+          ~/.cargo/bin/flutter_rust_bridge_codegen \
+            --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+
+      - name: Сохранение bridge-артефактов
+        uses: actions/upload-artifact@v4
+        with:
+          name: bridge-artifact
+          path: |
+            rustdesk/src/bridge_generated.rs
+            rustdesk/src/bridge_generated.io.rs
+            rustdesk/flutter/lib/generated_bridge.dart
+            rustdesk/flutter/lib/generated_bridge.freezed.dart
+            rustdesk/flutter/macos/Runner/bridge_generated.h
+            rustdesk/flutter/ios/Runner/bridge_generated.h
+          retention-days: 1
+
+  build-windows:
+    name: Build Windows x64 (.exe)
+    needs: [generate-bridge]
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    env:
+      RENDEZVOUS_SERVER: ${{ inputs.server_domain }}
+      API_SERVER: ${{ inputs.api_server }}
+      RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
+      APP_NAME: ${{ inputs.app_name }}
+      CLIENT_VERSION: ${{ inputs.client_version }}
+      VCPKG_ROOT: C:\vcpkg
+      VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+
+    steps:
+      - name: Export GitHub Actions cache env
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Проверка секрета RS_PUB_KEY
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RS_PUB_KEY)) {
+            Write-Error "Не задан секрет RS_PUB_KEY в Settings -> Secrets and variables -> Actions!"
+            exit 1
+          }
+          Write-Host "RENDEZVOUS_SERVER = $env:RENDEZVOUS_SERVER"
+          Write-Host "API_SERVER        = $env:API_SERVER"
+          Write-Host "APP_NAME          = $env:APP_NAME"
+
+      - name: Checkout текущего репозитория (брендинг/иконки)
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Клонирование RustDesk (${{ inputs.rustdesk_tag }})
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch "${{ inputs.rustdesk_tag }}" --recurse-submodules --shallow-submodules https://github.com/rustdesk/rustdesk.git rustdesk
+
+      - name: Восстановление bridge-файлов
+        uses: actions/download-artifact@v4
+        with:
+          name: bridge-artifact
+          path: rustdesk
+
+      - name: Применение настроек сервера и брендинга itDesk
+        shell: pwsh
+        run: |
+          & "repo/client/patches/apply-branding.ps1" `
+            -RustDeskDir "rustdesk" `
+            -RepoDir "repo" `
+            -ServerDomain "$env:RENDEZVOUS_SERVER" `
+            -PubKey "$env:RS_PUB_KEY" `
+            -AppName "$env:APP_NAME"
+
+      - name: Установка LLVM ${{ env.LLVM_VERSION }}
+        uses: KyleMayes/install-llvm-action@v1
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Установка Flutter ${{ env.FLUTTER_VERSION }} и кастомного engine RustDesk
+        shell: pwsh
+        run: |
+          curl.exe -fsSL "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_$($env:FLUTTER_VERSION)-stable.zip" -o flutter.zip
+          7z x flutter.zip -oC:\ -y | Out-Null
+          Remove-Item flutter.zip -Force
+          git config --global --add safe.directory C:/flutter
+          "C:\flutter\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:Path = "C:\flutter\bin;$env:Path"
+
+          flutter --version
+          flutter precache --windows
+          curl.exe -fsSL "https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip" -o windows-x64-release.zip
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release -Force
+          Copy-Item -Path "windows-x64-release/*" -Destination "C:\flutter\bin\cache\artifacts\engine\windows-x64-release\" -Recurse -Force
+          if (Test-Path "rustdesk\.github\patches\flutter_3.24.4_dropdown_menu_enableFilter.diff") {
+            Copy-Item "rustdesk\.github\patches\flutter_3.24.4_dropdown_menu_enableFilter.diff" "C:\flutter\" -Force
+            git -C "C:\flutter" apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          }
+
+      - name: Установка Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: "rustfmt"
+
+      - name: Настройка vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Установка vcpkg зависимостей
+        working-directory: rustdesk
+        shell: bash
+        run: |
+          $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Сборка RustDesk (Rust + Flutter)
+        working-directory: rustdesk
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          Expand-Archive usbmmidd_v2.zip -DestinationPath . -Force
+          python3 .\build.py --portable --hwcodec --flutter --vram --skip-portable-pack
+          Remove-Item -Path usbmmidd_v2\Win32 -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat" -Force -ErrorAction SilentlyContinue
+          Move-Item -Path ./flutter/build/windows/x64/runner/Release -Destination ./rustdesk-out
+          Move-Item -Path .\usbmmidd_v2 -Destination ./rustdesk-out -Force
+
+      - name: Упаковка в единый самодостаточный .exe
+        working-directory: rustdesk
+        shell: bash
+        run: |
+          runner_res=$(find . -name "Runner.res" | head -n 1 || true)
+          if [ -n "$runner_res" ]; then
+            cp "$runner_res" ./libs/portable/Runner.res
+          fi
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../rustdesk-out/ -o . -e ../../rustdesk-out/rustdesk.exe
+          popd
+          mkdir -p ../dist
+          OUT_NAME="${APP_NAME}-${CLIENT_VERSION}.exe"
+          cp ./target/release/rustdesk-portable-packer.exe "../dist/${OUT_NAME}"
+          ls -lh "../dist/${OUT_NAME}"
+
+      - name: Загрузка готового .exe в Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.app_name }}-${{ inputs.client_version }}-windows-x64
+          path: dist/${{ inputs.app_name }}-${{ inputs.client_version }}.exe
+          retention-days: 30
+
