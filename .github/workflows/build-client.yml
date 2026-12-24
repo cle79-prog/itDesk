@@ -12,9 +12,9 @@ on:
         required: true
         default: "itDesk"
       client_version:
-        description: "Версия сборки (например, v7 -> itDesk-v7.exe)"
+        description: "Версия сборки (например, v8 -> itDesk-v8.exe)"
         required: true
-        default: "v7"
+        default: "v8"
       server_domain:
         description: "Домен ID/Relay-сервера (без https://)"
         required: true

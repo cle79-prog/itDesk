@@ -132,17 +132,19 @@ if (Test-Path $runnerRcFile) {
     Write-Host "Обновлены метаданные Windows в $runnerRcFile"
 }
 
-$ruLangFile = Join-Path $RustDeskDir "src\lang\ru.rs"
-if (Test-Path $ruLangFile) {
-    $ru = Get-Content $ruLangFile -Raw -Encoding UTF8
-    $ru = [regex]::Replace($ru, '(\("[^"]+",\s*")([^"]*)("\))', {
-        param($m)
-        $val = $m.Groups[2].Value -replace 'RustDesk', $AppName
-        return $m.Groups[1].Value + $val + $m.Groups[3].Value
-    })
-    $ru = $ru -replace "`"Основано на $AppName`"", "`"$AppName`""
-    Set-Content -Path $ruLangFile -Value $ru -Encoding UTF8
-    Write-Host "Обновлен русский перевод в $ruLangFile"
+foreach ($langRel in @("src\lang\ru.rs", "src\lang\en.rs")) {
+    $langFile = Join-Path $RustDeskDir $langRel
+    if (Test-Path $langFile) {
+        $lc = Get-Content $langFile -Raw -Encoding UTF8
+        $lc = [regex]::Replace($lc, '(\("(?:[^"\\]|\\.)*",\s*")((?:[^"\\]|\\.)*)("\))', {
+            param($m)
+            $val = $m.Groups[2].Value -replace 'RustDesk', $AppName
+            return $m.Groups[1].Value + $val + $m.Groups[3].Value
+        })
+        $lc = $lc -replace "`"Основано на $AppName`"", "`"$AppName`""
+        Set-Content -Path $langFile -Value $lc -Encoding UTF8
+        Write-Host "Обновлен языковой файл: $langFile"
+    }
 }
 
 # 5. Чистая компактная шапка itDesk + удаление стандартного лого/баннера RustDesk
@@ -431,28 +433,38 @@ static ref ITDESK_SESSION_DEADLINES: Arc<Mutex<HashMap<i32, Instant>>> = Default
 "@
     $cc = [regex]::new([regex]::Escape($wlAnchor)).Replace($cc, $helperMethod, 1)
 
-    # Проверяем таймер лимита внутри цикла соединения (каждые 30 сек на file_timer)
-    $timerAnchor = '                        conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));'
+    # Проверяем таймер лимита внутри цикла соединения (работает и во время передачи файлов) и чистим при выходе
+    $timerAnchor = '                _ = conn.file_timer.tick() => {'
     if ($cc -notmatch [regex]::Escape($timerAnchor)) {
-        throw "Не найден якорь conn.file_timer в $connFile"
+        throw "Не найден якорь conn.file_timer.tick() в $connFile"
     }
     $timerReplacement = @"
-                        conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
-                        let itdesk_expired = ITDESK_SESSION_DEADLINES
-                            .lock()
-                            .unwrap()
-                            .get(&id)
-                            .map(|d| Instant::now() >= *d)
-                            .unwrap_or(false);
-                        if itdesk_expired {
-                            ITDESK_SESSION_DEADLINES.lock().unwrap().remove(&id);
-                            manual_disconnect = true;
-                            conn.send_close_reason_no_retry("Время сеанса истекло (лимит itDesk)").await;
-                            conn.on_close("itDesk time limit", true).await;
-                            break;
-                        }
+                _ = conn.file_timer.tick() => {
+                    let itdesk_expired = ITDESK_SESSION_DEADLINES
+                        .lock()
+                        .unwrap()
+                        .get(&id)
+                        .map(|d| Instant::now() >= *d)
+                        .unwrap_or(false);
+                    if itdesk_expired {
+                        ITDESK_SESSION_DEADLINES.lock().unwrap().remove(&id);
+                        manual_disconnect = true;
+                        conn.send_close_reason_no_retry("Время сеанса истекло (лимит itDesk)").await;
+                        conn.on_close("itDesk time limit", true).await;
+                        break;
+                    }
 "@
     $cc = [regex]::new([regex]::Escape($timerAnchor)).Replace($cc, $timerReplacement, 1)
+
+    $exitLoopAnchor = '        log::info!("#{} connection loop exited", id);'
+    if ($cc -notmatch [regex]::Escape($exitLoopAnchor)) {
+        throw "Не найден якорь connection loop exited в $connFile"
+    }
+    $exitLoopReplacement = @"
+        ITDESK_SESSION_DEADLINES.lock().unwrap().remove(&id);
+        log::info!("#{} connection loop exited", id);
+"@
+    $cc = [regex]::new([regex]::Escape($exitLoopAnchor)).Replace($cc, $exitLoopReplacement, 1)
 
     Set-Content -Path $connFile -Value $cc -Encoding UTF8
     Write-Host "Увеличен SWITCH_SIDES_UUID_TTL до 60 сек и добавлена проверка лимитов itDesk в $connFile"
